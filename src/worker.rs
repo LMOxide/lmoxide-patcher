@@ -3,8 +3,9 @@
 //! Trust differs from the CLI on purpose: the CLI trusts the first key it sees, the window asks.
 //! A job that meets an unknown key (fresh install) or a changed one stops with
 //! [`Msg::Trust`]; if the user accepts, the window runs the job again with that key pinned.
-//! Keys the user accepted before ([`Request::trusted_keys`]) are taken without asking, so
-//! switching an install between servers doesn't ask about the same key again.
+//! Keys the user accepted before for the same server ([`Request::trusted_keys`]) are taken
+//! without asking, so switching an install between servers doesn't ask about each one's key again.
+//! A key accepted for another server still asks.
 
 use std::{
     path::PathBuf,
@@ -42,7 +43,8 @@ pub struct Request {
     pub jobs: usize,
     /// A key the user accepted (hex), pinned instead of the stored one.
     pub trust: Option<String>,
-    /// Keys (hex) the user trusted before, for any server: taken without asking.
+    /// Keys (hex) the user trusted before for this `server` (only for it: see
+    /// `Settings::trusted`): taken without asking.
     pub trusted_keys: Vec<String>,
     /// Set by the window to stop hashing and downloads (the task is aborted too).
     pub cancel: Arc<AtomicBool>,
@@ -424,18 +426,18 @@ mod tests {
         let (a, b) = servers.split_once(',').unwrap();
         let dir = std::env::temp_dir().join(format!("lmoxide-patcher-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut known = Vec::new();
+        let mut known = std::collections::HashMap::new();
         for server in [a, b] {
-            let key = asks(&sync_msgs(server, &dir, None, &known).await).expect("a new key is asked about");
-            assert!(synced(&sync_msgs(server, &dir, Some(key.clone()), &known).await));
-            known.push(key);
+            let key = asks(&sync_msgs(server, &dir, None, &[]).await).expect("a new key is asked about");
+            assert!(synced(&sync_msgs(server, &dir, Some(key.clone()), &[]).await));
+            known.insert(server, key);
         }
         for server in [a, b, a] {
-            let msgs = sync_msgs(server, &dir, None, &known).await;
+            let msgs = sync_msgs(server, &dir, None, &[known[server].clone()]).await;
             assert!(asks(&msgs).is_none() && synced(&msgs), "{server} asked again");
         }
-        // a key nobody accepted still asks
-        assert!(asks(&sync_msgs(b, &dir, None, &known[..1]).await).is_some());
+        // a key accepted only for the other server still asks
+        assert!(asks(&sync_msgs(b, &dir, None, &[known[a].clone()]).await).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
