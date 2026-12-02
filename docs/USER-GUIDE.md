@@ -79,9 +79,11 @@ key and asks before trusting it (the CLI trusts it silently). It is then stored 
 If a later manifest is signed with a different key, the window says so and shows both keys. Only
 accept the new one if the server's operator changed it.
 
-The patcher remembers every key you accepted, for all profiles. A server signed with one of them
-doesn't ask again, so you can switch one install between servers without confirming the same key
-each time. Only a key you haven't accepted before asks.
+The patcher remembers every key you accepted, with the server you accepted it for (for all
+profiles). That server signing with it again doesn't ask, so you can switch one install between
+servers without confirming each one's key every time. A key you accepted for a different server
+still asks: from another address it's someone else's key. (Version 0.1.1 remembered keys
+without their server; those are asked about once more.)
 
 File bodies are checked against the signed sha256, so plain HTTP is safe against tampering.
 

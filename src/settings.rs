@@ -19,9 +19,13 @@ pub struct Settings {
     pub show_log: bool,
     /// Offer newer builds of this patcher when the server has them.
     pub check_patcher_updates: bool,
-    /// Signing keys (hex) the user trusted, for any server: an install that meets one again,
-    /// e.g. after switching servers, takes it without asking.
-    pub trusted_keys: Vec<String>,
+    /// Signing keys the user trusted, each for the server it was trusted for: an install that
+    /// meets one again from that server (e.g. after switching back to it) takes it without asking.
+    /// A key trusted for one server is not trusted for another: it would let that server's
+    /// operator, on the way to the other server, sign files and patcher updates for its installs.
+    /// (The first list, `trusted_keys`, held keys for any server; it is dropped on load, so each
+    /// server's key is asked about once more.)
+    pub trusted: Vec<TrustedKey>,
     // The first version's flat settings, moved into the first profile on load (plain fields,
     // not a flattened struct: eframe stores RON, which can't read flattened structs back).
     #[serde(skip_serializing, deserialize_with = "plain")]
@@ -34,6 +38,20 @@ pub struct Settings {
     username: Option<String>,
     #[serde(skip_serializing, deserialize_with = "plain")]
     windows_runner: Option<String>,
+}
+
+/// A signing key (hex) the user trusted for one server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedKey {
+    /// The server as [`server_id`] writes it.
+    pub server: String,
+    pub key: String,
+}
+
+/// A server address compared case-insensitively and without a trailing `/`
+/// (`HTTPS://Host:8080/` is `https://host:8080`).
+pub fn server_id(server: &str) -> String {
+    server.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// A value saved as itself (RON would want `Some(…)` for an `Option`).
@@ -76,7 +94,7 @@ impl Default for Settings {
             jobs: 4,
             show_log: false,
             check_patcher_updates: true,
-            trusted_keys: Vec::new(),
+            trusted: Vec::new(),
             server: None,
             dir: None,
             platform: None,
@@ -148,15 +166,17 @@ impl Settings {
         self.current = self.current.min(self.profiles.len() - 1);
     }
 
-    /// Whether the user trusted `key` (hex) before.
-    pub fn key_trusted(&self, key: &str) -> bool {
-        self.trusted_keys.iter().any(|k| k.eq_ignore_ascii_case(key.trim()))
+    /// The keys (hex) the user trusted for `server`.
+    pub fn keys_for(&self, server: &str) -> Vec<String> {
+        let server = server_id(server);
+        self.trusted.iter().filter(|t| t.server == server).map(|t| t.key.clone()).collect()
     }
 
-    /// Remembers that the user trusts `key` (hex).
-    pub fn trust_key(&mut self, key: &str) {
-        if !self.key_trusted(key) {
-            self.trusted_keys.push(key.trim().to_ascii_lowercase());
+    /// Remembers that the user trusts `key` (hex) for `server`.
+    pub fn trust_key(&mut self, server: &str, key: &str) {
+        let (server, key) = (server_id(server), key.trim().to_ascii_lowercase());
+        if !server.is_empty() && !self.trusted.iter().any(|t| t.server == server && t.key == key) {
+            self.trusted.push(TrustedKey { server, key });
         }
     }
 
@@ -227,6 +247,25 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_trusted_per_server() {
+        let mut s = Settings::default();
+        s.trust_key("https://a.example:8080/", "AABB");
+        s.trust_key("HTTPS://A.example:8080", "aabb");
+        assert_eq!(s.keys_for("https://a.example:8080"), vec!["aabb".to_string()]);
+        assert!(s.keys_for("https://b.example").is_empty(), "a key trusted for a is not trusted for b");
+        s.trust_key("https://b.example", "ccdd");
+        assert_eq!(s.keys_for("https://b.example/"), vec!["ccdd".to_string()]);
+        assert_eq!(s.trusted.len(), 2);
+    }
+
+    #[test]
+    fn keys_trusted_for_any_server_are_dropped() {
+        // as 0.1.1 saved them
+        let s: Settings = ron::from_str(r#"(profiles: [], current: 0, trusted_keys: ["aabb"])"#).unwrap();
+        assert!(s.trusted.is_empty());
+    }
 
     #[test]
     fn first_version_settings_become_a_profile() {
