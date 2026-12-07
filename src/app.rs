@@ -250,10 +250,21 @@ impl PatcherApp {
 
     fn location_changed(&mut self) {
         let platform = self.settings.profile().platform;
-        // installs from before the list (or trusted by the CLI) count as the user's choice
-        if let Ok(Some(key)) = stored_key(&self.dir()) {
-            let server = self.settings.profile().server.clone();
+        // An install from before the per-server list (or trusted by the CLI) counts as the
+        // user's choice for the server it came from: only when nothing is trusted for this
+        // server yet, and only if the install came from this server (or doesn't say, as
+        // before the patcher recorded it; then it's recorded now). Otherwise changing the
+        // server field would vouch for the old server's key.
+        let server = self.settings.profile().server.clone();
+        let from = worker::install_server(&self.dir());
+        if self.settings.keys_for(&server).is_empty()
+            && from.as_ref().is_none_or(|s| *s == crate::settings::server_id(&server))
+            && let Ok(Some(key)) = stored_key(&self.dir())
+        {
             self.settings.trust_key(&server, &public_key_hex(&key));
+            if from.is_none() && !server.trim().is_empty() {
+                let _ = worker::record_server(&self.dir(), &server);
+            }
         }
         self.installed = worker::installed(&self.dir(), platform);
         self.existing = self.installed.is_none() && self.dir().join(executable_name(platform)).is_file();
