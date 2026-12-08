@@ -1183,7 +1183,7 @@ impl PatcherApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(addr).monospace());
                     if let Some((color, text)) = self.game.as_ref().and_then(game_line) {
-                        ui.label(RichText::new(text).color(color));
+                        ui.label(RichText::new(text).color(color)).on_hover_text(UNVERIFIED);
                     }
                 });
                 ui.end_row();
@@ -1215,14 +1215,16 @@ impl PatcherApp {
                     ui.label(RichText::new(name).strong()).on_hover_text(about);
                     ui.end_row();
                 }
-                if let Some(site) = &info.website {
+                // (from the server's unsigned info: only web links, marked as unverified)
+                if let Some(site) = info.website.as_deref().filter(|s| web_link(s)) {
                     key(ui, "Website");
                     let open = self.game.as_ref().and_then(|g| g.registration_open) == Some(true);
                     ui.horizontal(|ui| {
-                        ui.hyperlink_to(format!("{} {site}", icon::GLOBE), site);
+                        ui.hyperlink_to(format!("{} {site}", icon::GLOBE), site).on_hover_text(UNVERIFIED);
                         if open {
-                            ui.hyperlink_to("Create an account", site);
+                            ui.hyperlink_to("Create an account", site).on_hover_text(UNVERIFIED);
                         }
+                        ui.label(RichText::new("unverified").weak().small()).on_hover_text(UNVERIFIED);
                     });
                     ui.end_row();
                 }
@@ -1621,6 +1623,18 @@ impl eframe::App for PatcherApp {
 
 /// "online, 3 players" and its colour, from the API's status.
 /// A server kind (`Info::kind`) as shown: a name, and what it means.
+/// What the window says about the server's website and its game status (from its API, at the
+/// info's `api_url`): they come from the server's info, which isn't signed (unlike the file
+/// list) and travels over plain HTTP.
+const UNVERIFIED: &str = "From the server's unsigned information, which someone on the network could change. \
+                          Check the address before you enter a password there.";
+
+/// Whether `url` is a web address the window may link to (not a file or a script).
+fn web_link(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 fn kind_label(kind: &str) -> (String, &'static str) {
     match kind {
         "progression" => ("Progression".into(), "XP, levels and minifigure ranks, as live"),
@@ -1722,6 +1736,14 @@ fn human_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_links() {
+        assert!(web_link("https://example.org/register") && web_link("HTTP://example.org"));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "C:\\Windows\\calc.exe", "smb://host/share", ""] {
+            assert!(!web_link(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn formatting() {
