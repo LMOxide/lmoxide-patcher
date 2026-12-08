@@ -357,6 +357,7 @@ async fn sync_job(req: &Request, out: &Outbox) -> Result<(), String> {
         }
         r => r.map_err(err)?,
     };
+    refuse_rollback(&req.dir, &manifest)?;
 
     let progress: sync::ProgressFn = {
         let out = out.clone();
@@ -376,6 +377,19 @@ async fn sync_job(req: &Request, out: &Outbox) -> Result<(), String> {
             out.send(Msg::Verified(plan));
         }
         Job::Check => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Refuses a manifest older than the one installed (`generated_at`): an old, validly signed
+/// manifest replayed by someone on the network path would roll the install back (an old login
+/// key, old files). The command-line patcher's `--allow-downgrade` takes one anyway.
+fn refuse_rollback(dir: &std::path::Path, manifest: &Manifest) -> Result<(), String> {
+    if sync::older_than_installed(dir, manifest) {
+        return Err("The server's files are older than the ones installed, so nothing was changed. Someone on the network \
+                    may be replaying an old update. If the server really went back to an older build, update with the \
+                    command-line patcher and --allow-downgrade."
+            .into());
     }
     Ok(())
 }
@@ -412,6 +426,34 @@ mod tests {
 
     fn synced(msgs: &[Msg]) -> bool {
         msgs.iter().any(|m| matches!(m, Msg::Synced { .. }))
+    }
+
+    /// An older manifest than the installed one is refused, as the command-line patcher does.
+    #[test]
+    fn rollbacks_are_refused() {
+        use lmoxide_patch::manifest::{Launch, SignedManifest, generate_signing_key};
+        let dir = tempfile::tempdir().unwrap();
+        let key = generate_signing_key();
+        let at = |t: u64| Manifest {
+            format: lmoxide_patch::manifest::MANIFEST_FORMAT,
+            server: "test".into(),
+            platform: Platform::Linux,
+            version: "v".into(),
+            generated_at: t,
+            login_public_key: None,
+            universe_addr: "127.0.0.1:7000".into(),
+            files: Vec::new(),
+            remove: Vec::new(),
+            launch: Launch::default(),
+            modes: Vec::new(),
+        };
+        assert!(refuse_rollback(dir.path(), &at(50)).is_ok(), "nothing installed");
+        let signed = SignedManifest::sign(&at(100), &key).unwrap();
+        Trust::FirstUse.verify(dir.path(), &signed, Platform::Linux).unwrap();
+        sync::save_manifest(dir.path(), &signed).unwrap();
+        assert!(refuse_rollback(dir.path(), &at(50)).unwrap_err().contains("older"));
+        assert!(refuse_rollback(dir.path(), &at(100)).is_ok());
+        assert!(refuse_rollback(dir.path(), &at(101)).is_ok());
     }
 
     /// Switching one install between two servers asks about each key once.
