@@ -3,8 +3,9 @@
 //! Trust differs from the CLI on purpose: the CLI trusts the first key it sees, the window asks.
 //! A job that meets an unknown key (fresh install) or a changed one stops with
 //! [`Msg::Trust`]; if the user accepts, the window runs the job again with that key pinned.
-//! Keys the user accepted before ([`Request::trusted_keys`]) are taken without asking, so
-//! switching an install between servers doesn't ask about the same key again.
+//! Keys the user accepted before for the same server ([`Request::trusted_keys`]) are taken
+//! without asking, so switching an install between servers doesn't ask about each one's key again.
+//! A key accepted for another server still asks.
 
 use std::{
     path::PathBuf,
@@ -42,7 +43,8 @@ pub struct Request {
     pub jobs: usize,
     /// A key the user accepted (hex), pinned instead of the stored one.
     pub trust: Option<String>,
-    /// Keys (hex) the user trusted before, for any server: taken without asking.
+    /// Keys (hex) the user trusted before for this `server` (only for it: see
+    /// `Settings::trusted`): taken without asking.
     pub trusted_keys: Vec<String>,
     /// Set by the window to stop hashing and downloads (the task is aborted too).
     pub cancel: Arc<AtomicBool>,
@@ -51,6 +53,30 @@ pub struct Request {
     /// The game mode to install (its LocalConfig.xml; `Manifest::for_mode`); `None`: the
     /// server's default.
     pub mode: Option<String>,
+}
+
+/// Where an install records the server it was last installed or updated from (next to the
+/// stored key, `.lmoxide/server-key`; manifests can't write into `.lmoxide/`).
+const SERVER_FILE: &str = ".lmoxide/patcher-server";
+
+/// The server (`settings::server_id`) the install in `dir` was last installed or updated from,
+/// if the patcher recorded one.
+pub fn install_server(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(SERVER_FILE)).ok().map(|s| crate::settings::server_id(&s)).filter(|s| !s.is_empty())
+}
+
+/// Records that the install in `dir` comes from `server`.
+pub fn record_server(dir: &std::path::Path, server: &str) -> std::io::Result<()> {
+    if let Some(parent) = dir.join(SERVER_FILE).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dir.join(SERVER_FILE), crate::settings::server_id(server))
+}
+
+/// Whether the install's stored key vouches for `server`: a key stored while the install came
+/// from another server says nothing about this one (the user is asked instead).
+pub fn vouches(dir: &std::path::Path, server: &str) -> bool {
+    install_server(dir).is_none_or(|s| s == crate::settings::server_id(server))
 }
 
 /// This program's name in the server's patcher releases.
@@ -193,7 +219,7 @@ async fn check(req: &Request, out: &Outbox) -> Result<(), String> {
             out.send(Msg::Status(Status::UpToDate));
             return Ok(());
         }
-        (None, _) if stored_key(&req.dir).map_err(err)?.is_none() => {
+        (None, _) if stored_key(&req.dir).map_err(err)?.filter(|_| vouches(&req.dir, &req.server)).is_none() => {
             if let Some(&bytes) = info.install_bytes.get(&req.platform) {
                 out.send(Msg::Status(Status::NotInstalled { bytes }));
                 return Ok(());
@@ -216,7 +242,7 @@ async fn check(req: &Request, out: &Outbox) -> Result<(), String> {
         }
         r => r.map_err(err)?.unwrap(),
     };
-    let status = match stored_key(&req.dir).map_err(err)? {
+    let status = match stored_key(&req.dir).map_err(err)?.filter(|_| vouches(&req.dir, &req.server)) {
         // Nothing trusted yet: the size is only for display, the install verifies.
         None => {
             let bytes = serde_json::from_str::<Manifest>(&signed.manifest)
@@ -254,6 +280,9 @@ async fn patcher_update(client: &Client, info: &Info, req: &Request, out: &Outbo
         return;
     }
     let Ok(Some(key)) = stored_key(&req.dir) else { return };
+    if !vouches(&req.dir, &req.server) {
+        return;
+    }
     match selfupdate::check(client, PATCHER_NAME, platform, PATCHER_VERSION, &key).await {
         Ok(Some(r)) => out.send(Msg::PatcherUpdate(r)),
         Ok(None) => {}
@@ -334,7 +363,7 @@ async fn sync_job(req: &Request, out: &Outbox) -> Result<(), String> {
     let client = Client::new(&req.server).map_err(|e| e.to_string())?;
     let err = |e| describe(&client, req.platform, e);
     let signed = fetch(&client, req.platform, out).await.map_err(err)?;
-    let stored = stored_key(&req.dir).map_err(err)?;
+    let stored = stored_key(&req.dir).map_err(err)?.filter(|_| vouches(&req.dir, &req.server));
     let remembered = req.trust.is_none()
         && req.knows(&signed.key)
         && stored.is_none_or(|k| !public_key_hex(&k).eq_ignore_ascii_case(signed.key.trim()));
@@ -368,6 +397,7 @@ async fn sync_job(req: &Request, out: &Outbox) -> Result<(), String> {
             let (plan, report) = sync::sync(&client, &req.dir, &manifest, &opts, &progress).await.map_err(err)?;
             sync::save_manifest(&req.dir, &signed).map_err(err)?;
             sync::save_mode(&req.dir, req.mode.as_deref()).map_err(err)?;
+            record_server(&req.dir, &req.server).map_err(|e| err(e.into()))?;
             out.send(Msg::Synced { plan, report, manifest });
         }
         Job::Verify { full } => {
@@ -383,6 +413,22 @@ async fn sync_job(req: &Request, out: &Outbox) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_key_vouches_only_for_its_server() {
+        let dir = std::env::temp_dir().join(format!("lmoxide-patcher-vouch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // nothing recorded (an install from before, or the CLI's): as before
+        assert_eq!(install_server(&dir), None);
+        assert!(vouches(&dir, "http://x.example/"));
+        record_server(&dir, "HTTP://X.example/").unwrap();
+        assert_eq!(install_server(&dir).as_deref(), Some("http://x.example"));
+        assert!(vouches(&dir, "http://x.example"));
+        // the same install pointed at another server: its key isn't that server's
+        assert!(!vouches(&dir, "http://y.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Runs `job` against `server` and returns what it reported.
     async fn sync_msgs(server: &str, dir: &std::path::Path, trust: Option<String>, trusted_keys: &[String]) -> Vec<Msg> {
@@ -424,18 +470,18 @@ mod tests {
         let (a, b) = servers.split_once(',').unwrap();
         let dir = std::env::temp_dir().join(format!("lmoxide-patcher-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut known = Vec::new();
+        let mut known = std::collections::HashMap::new();
         for server in [a, b] {
-            let key = asks(&sync_msgs(server, &dir, None, &known).await).expect("a new key is asked about");
-            assert!(synced(&sync_msgs(server, &dir, Some(key.clone()), &known).await));
-            known.push(key);
+            let key = asks(&sync_msgs(server, &dir, None, &[]).await).expect("a new key is asked about");
+            assert!(synced(&sync_msgs(server, &dir, Some(key.clone()), &[]).await));
+            known.insert(server, key);
         }
         for server in [a, b, a] {
-            let msgs = sync_msgs(server, &dir, None, &known).await;
+            let msgs = sync_msgs(server, &dir, None, &[known[server].clone()]).await;
             assert!(asks(&msgs).is_none() && synced(&msgs), "{server} asked again");
         }
-        // a key nobody accepted still asks
-        assert!(asks(&sync_msgs(b, &dir, None, &known[..1]).await).is_some());
+        // a key accepted only for the other server still asks
+        assert!(asks(&sync_msgs(b, &dir, None, &[known[a].clone()]).await).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

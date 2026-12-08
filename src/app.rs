@@ -250,9 +250,21 @@ impl PatcherApp {
 
     fn location_changed(&mut self) {
         let platform = self.settings.profile().platform;
-        // installs from before the list (or trusted by the CLI) count as the user's choice
-        if let Ok(Some(key)) = stored_key(&self.dir()) {
-            self.settings.trust_key(&public_key_hex(&key));
+        // An install from before the per-server list (or trusted by the CLI) counts as the
+        // user's choice for the server it came from: only when nothing is trusted for this
+        // server yet, and only if the install came from this server (or doesn't say, as
+        // before the patcher recorded it; then it's recorded now). Otherwise changing the
+        // server field would vouch for the old server's key.
+        let server = self.settings.profile().server.clone();
+        let from = worker::install_server(&self.dir());
+        if self.settings.keys_for(&server).is_empty()
+            && from.as_ref().is_none_or(|s| *s == crate::settings::server_id(&server))
+            && let Ok(Some(key)) = stored_key(&self.dir())
+        {
+            self.settings.trust_key(&server, &public_key_hex(&key));
+            if from.is_none() && !server.trim().is_empty() {
+                let _ = worker::record_server(&self.dir(), &server);
+            }
         }
         self.installed = worker::installed(&self.dir(), platform);
         self.existing = self.installed.is_none() && self.dir().join(executable_name(platform)).is_file();
@@ -290,7 +302,7 @@ impl PatcherApp {
             platform: self.settings.profile().platform,
             jobs: self.settings.jobs,
             trust,
-            trusted_keys: self.settings.trusted_keys.clone(),
+            trusted_keys: self.settings.keys_for(&self.settings.profile().server),
             cancel: Arc::new(AtomicBool::new(false)),
             patcher_updates: self.settings.check_patcher_updates && self.patcher_updated.is_none(),
             mode: Some(self.settings.profile().mode.trim().to_string()).filter(|m| !m.is_empty()),
@@ -1543,7 +1555,7 @@ impl PatcherApp {
         if let Some(accept) = decision {
             let t = self.trust.take().unwrap();
             if accept {
-                self.settings.trust_key(&t.got);
+                self.settings.trust_key(&t.req.server, &t.got);
                 self.start(t.req.job, Some(t.got));
             }
         }
